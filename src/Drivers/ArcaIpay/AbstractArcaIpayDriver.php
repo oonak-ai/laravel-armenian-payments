@@ -620,7 +620,7 @@ abstract class AbstractArcaIpayDriver implements DriverInterface
     {
         try {
             $response = $this->newSecureHttpRequest()
-                ->acceptJson()
+                ->accept('application/json, text/plain, */*')
                 ->asForm()
                 ->post($url, $params);
         } catch (Throwable $e) {
