@@ -70,4 +70,65 @@ final class StrictTlsEnforcementTest extends TestCase
             );
         }
     }
+
+    public function test_all_drivers_reject_invalid_base_urls_unsafe_redirect_urls_and_redact_exceptions(): void
+    {
+        $badUrls = [
+            'http://bank.am/api',
+            'https://user:pass@bank.am/api',
+            'https://bank.am/api?foo=1',
+            'https://bank.am/api#frag',
+            'https://bank.am\\api',
+            "https://bank.am/api\n",
+        ];
+
+        $req = new CheckoutRequest(orderId: 101, amount: 1000, currency: 'AMD', returnUrl: 'https://shop.am/r');
+
+        foreach ($badUrls as $badUrl) {
+            $http = new HttpFactory();
+            $http->fake();
+
+            $this->assertFalse((new AmeriaVposDriver(['test' => ['base_url' => $badUrl, 'client_id' => 'c', 'username' => 'u', 'password' => 'p']], 'test', 30, $http))->checkout($req)->success);
+            $this->assertFalse((new InecoDriver(['test' => ['base_url' => $badUrl, 'username' => 'u', 'password' => 'p']], 'test', 30, $http))->checkout($req)->success);
+            $this->assertFalse((new AraratBankDriver(['test' => ['base_url' => $badUrl, 'username' => 'u', 'password' => 'p']], 'test', 30, $http))->checkout($req)->success);
+            $this->assertFalse((new FastShiftDriver(['test' => ['base_url' => $badUrl, 'bearer_token' => 't']], 'test', 30, $http))->checkout($req)->success);
+            $this->assertFalse((new AcbaWay4Driver(['test' => ['gateway_url' => $badUrl, 'merchant_id' => '123', 'terminal_id' => '12345678', 'secret_key' => 'secret']], 'test', 30, $http))->checkout($req)->success);
+
+            $http->assertNothingSent();
+        }
+
+        // Non-HTTPS or userinfo formUrl from ArCa / Ineco must be rejected.
+        $httpArca = new HttpFactory();
+        $httpArca->fake(['*' => $httpArca->response(['errorCode' => '0', 'orderId' => 'A1', 'formUrl' => 'http://evil.am/pay'], 200)]);
+        $arcaRes = (new AraratBankDriver(['test' => ['username' => 'u', 'password' => 'p']], 'test', 30, $httpArca))->checkout($req);
+        $this->assertFalse($arcaRes->success);
+        $this->assertSame('invalid_redirect_url', $arcaRes->errorCode);
+
+        $httpIneco = new HttpFactory();
+        $httpIneco->fake(['*' => $httpIneco->response(['errorCode' => '0', 'orderId' => 'I1', 'formUrl' => 'https://user:pass@pg.inecoecom.am/pay'], 200)]);
+        $inecoRes = (new InecoDriver(['test' => ['username' => 'u', 'password' => 'p']], 'test', 30, $httpIneco))->checkout($req);
+        $this->assertFalse($inecoRes->success);
+        $this->assertSame('invalid_redirect_url', $inecoRes->errorCode);
+
+        // Exception messages leaking Bearer / userinfo / password must be redacted across drivers.
+        $httpFail = new HttpFactory();
+        $httpFail->fake(static function (): never {
+            throw new \RuntimeException('Failed connecting to https://admin:s3cr3t@bank.am/api?password=pw999&token=tk888 with Bearer tok_secret_123');
+        });
+
+        $drivers = [
+            (new AmeriaVposDriver(['test' => ['client_id' => 'c', 'username' => 'u', 'password' => 'p']], 'test', 30, $httpFail))->checkout($req)->errorMessage,
+            (new InecoDriver(['test' => ['username' => 'u', 'password' => 'p']], 'test', 30, $httpFail))->checkout($req)->errorMessage,
+            (new AraratBankDriver(['test' => ['username' => 'u', 'password' => 'p']], 'test', 30, $httpFail))->checkout($req)->errorMessage,
+            (new FastShiftDriver(['test' => ['bearer_token' => 't']], 'test', 30, $httpFail))->checkout($req)->errorMessage,
+            (new AcbaWay4Driver(['test' => ['merchant_id' => '123', 'terminal_id' => '12345678', 'secret_key' => 'secret']], 'test', 30, $httpFail))
+                ->capture(new TransactionReference(gatewayOrderId: '000101', intRef: 'INT1', rrn: 'RRN1', amount: 1000, currency: 'AMD'), 1000.0)->message,
+        ];
+
+        foreach ($drivers as $msg) {
+            foreach (['s3cr3t', 'pw999', 'tk888', 'tok_secret_123'] as $secret) {
+                $this->assertStringNotContainsString($secret, $msg);
+            }
+        }
+    }
 }

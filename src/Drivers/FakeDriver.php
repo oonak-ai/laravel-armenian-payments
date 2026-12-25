@@ -149,7 +149,7 @@ final class FakeDriver implements DriverInterface
         return new TransactionResult(
             verified: true,
             status: TransactionStatus::Completed,
-            gatewayOrderId: (string) ($payload['ORDER'] ?? $payload['orderId'] ?? $payload['EDP_BILL_NO'] ?? 'FAKE-ORDER-1'),
+            gatewayOrderId: (string) ($payload['ORDER'] ?? $payload['orderId'] ?? $payload['EDP_BILL_NO'] ?? $payload['ap_order'] ?? 'FAKE-ORDER-1'),
             rrn: 'FAKE-RRN-001',
             intRef: 'FAKE-INT-001',
             amount: isset($payload['AMOUNT']) && is_numeric($payload['AMOUNT']) ? (float) $payload['AMOUNT'] : 1000.0,

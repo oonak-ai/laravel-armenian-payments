@@ -13,6 +13,7 @@ use OonaTools\ArmenianPayments\Data\TransactionResult;
 use OonaTools\ArmenianPayments\Drivers\Concerns\MakesHttpRequests;
 use OonaTools\ArmenianPayments\Enums\TransactionStatus;
 use OonaTools\ArmenianPayments\Support\Currency;
+use OonaTools\ArmenianPayments\Support\PayloadRedactor;
 use Throwable;
 
 /**
@@ -77,7 +78,9 @@ final class FastShiftDriver implements DriverInterface
     {
         $creds = $this->resolveCredentials($this->resolveEnvironment($environment));
 
-        return $creds['base_url'] !== '' && $creds['bearer_token'] !== '';
+        return $creds['base_url'] !== ''
+            && $this->isValidHttpsBaseUrl($creds['base_url'])
+            && self::isValidBearerToken($creds['bearer_token']);
     }
 
     public static function generateUuidV4(): string
@@ -94,9 +97,16 @@ final class FastShiftDriver implements DriverInterface
         $env = $this->resolveEnvironment($request->environment);
         $creds = $this->resolveCredentials($env);
 
-        if (! $this->isConfigured($env)) {
+        if (! $this->isValidHttpsBaseUrl($creds['base_url'])) {
             return CheckoutResponse::failure(
-                'FastShift credentials are incomplete. Please check configuration.',
+                'FastShift base_url must be a valid https:// URL without userinfo, query, fragment, backslash, or control characters.',
+                'invalid_base_url',
+            );
+        }
+
+        if (! self::isValidBearerToken($creds['bearer_token'])) {
+            return CheckoutResponse::failure(
+                'FastShift bearer_token is missing or contains invalid control characters.',
                 'config_incomplete',
             );
         }
@@ -115,8 +125,24 @@ final class FastShiftDriver implements DriverInterface
             );
         }
 
-        $orderGuid = self::isUuid($request->gatewayOrderId)
-            ? $request->gatewayOrderId
+        $rawGatewayOrderId = $request->gatewayOrderId;
+        if (
+            $rawGatewayOrderId !== ''
+            && (
+                preg_match('/[\x00-\x1F\x7F]/', $rawGatewayOrderId) === 1
+                || str_contains($rawGatewayOrderId, '.')
+                || str_contains($rawGatewayOrderId, '/')
+                || str_contains($rawGatewayOrderId, '\\')
+            )
+        ) {
+            return CheckoutResponse::failure(
+                'Invalid FastShift order_number.',
+                'invalid_order_number',
+            );
+        }
+
+        $orderGuid = self::isUuid($rawGatewayOrderId)
+            ? $rawGatewayOrderId
             : self::generateUuidV4();
 
         $body = [
@@ -133,7 +159,8 @@ final class FastShiftDriver implements DriverInterface
 
         $data = $resp['data'];
         $apiStatus = isset($data['status']) ? strtoupper((string) $data['status']) : '';
-        $redirectUrl = isset($data['data']['redirect_url']) ? trim((string) $data['data']['redirect_url']) : '';
+        $rawRedirectUrl = isset($data['data']['redirect_url']) ? (string) $data['data']['redirect_url'] : '';
+        $redirectUrl = trim($rawRedirectUrl);
         $returnedNum = isset($data['data']['order']['order_number'])
             ? trim((string) $data['data']['order']['order_number'])
             : $orderGuid;
@@ -146,6 +173,14 @@ final class FastShiftDriver implements DriverInterface
             return CheckoutResponse::failure(
                 sprintf('FastShift order registration failed: %s', $errDetail),
                 'register_failed',
+                $data,
+            );
+        }
+
+        if (! $this->isValidHttpsRedirectUrl($rawRedirectUrl)) {
+            return CheckoutResponse::failure(
+                'FastShift returned an invalid or non-HTTPS redirect_url.',
+                'invalid_redirect_url',
                 $data,
             );
         }
@@ -174,16 +209,31 @@ final class FastShiftDriver implements DriverInterface
             );
         }
 
-        $orderNumber = $this->extractField($payload, ['order_number', 'orderNumber']);
-        if ($orderNumber === '') {
+        $rawOrderNumber = '';
+        foreach (['order_number', 'orderNumber'] as $key) {
+            if (isset($payload[$key]) && is_scalar($payload[$key])) {
+                $rawOrderNumber = (string) $payload[$key];
+                if ($rawOrderNumber !== '') {
+                    break;
+                }
+            }
+        }
+        if (trim($rawOrderNumber) === '' && preg_match('/[\x00-\x1F\x7F]/', $rawOrderNumber) !== 1) {
             return TransactionResult::rejected(
                 'Missing FastShift order_number in callback payload.',
                 $payload,
                 self::SLUG,
             );
         }
+        if (! self::isSafeOrderNumber($rawOrderNumber)) {
+            return TransactionResult::rejected(
+                'Invalid FastShift order_number format.',
+                $payload,
+                self::SLUG,
+            );
+        }
 
-        return $this->queryOrderStatus($orderNumber, $env);
+        return $this->queryOrderStatus($rawOrderNumber, $env);
     }
 
     public function capture(TransactionReference $reference, float $amount): TransactionResult
@@ -388,7 +438,7 @@ final class FastShiftDriver implements DriverInterface
         } catch (Throwable $e) {
             return [
                 'ok' => false,
-                'error' => sprintf('Could not connect to FastShift: %s', $e->getMessage()),
+                'error' => sprintf('Could not connect to FastShift: %s', PayloadRedactor::redactString($e->getMessage())),
                 'data' => [],
             ];
         }
@@ -421,15 +471,21 @@ final class FastShiftDriver implements DriverInterface
             : [];
 
         $defaultBase = $environment === 'live' ? self::DEFAULT_LIVE_BASE_URL : self::DEFAULT_TEST_BASE_URL;
-        $baseUrl = trim((string) ($envConfig['base_url'] ?? $defaultBase));
+        $rawBaseUrl = array_key_exists('base_url', $envConfig) ? (string) $envConfig['base_url'] : $defaultBase;
+        $baseUrl = trim($rawBaseUrl, ' ');
         if ($baseUrl === '') {
             $baseUrl = $defaultBase;
         }
 
         return [
             'base_url' => rtrim($baseUrl, '/'),
-            'bearer_token' => trim((string) ($envConfig['bearer_token'] ?? '')),
+            'bearer_token' => trim((string) ($envConfig['bearer_token'] ?? ''), ' '),
         ];
+    }
+
+    private static function isValidBearerToken(string $token): bool
+    {
+        return $token !== '' && preg_match('/[\x00-\x1F\x7F]/', $token) !== 1;
     }
 
     private static function isUuid(string $value): bool
@@ -439,11 +495,11 @@ final class FastShiftDriver implements DriverInterface
 
     private static function isSafeOrderNumber(string $value): bool
     {
-        if ($value === '' || $value === '.' || strlen($value) > 128) {
+        if ($value === '' || strlen($value) > 128) {
             return false;
         }
 
-        if (str_contains($value, '..') || str_contains($value, '/') || str_contains($value, '\\')) {
+        if (str_contains($value, '.') || str_contains($value, '/') || str_contains($value, '\\')) {
             return false;
         }
 

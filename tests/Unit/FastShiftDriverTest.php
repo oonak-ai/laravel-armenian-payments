@@ -149,9 +149,11 @@ final class FastShiftDriverTest extends TestCase
             'order/123',
             'order\\123',
             'order..123',
+            'order.123',
             '.',
             'order 123',
             "order\r\n123",
+            "order123\n",
             "order\x00123",
             'order?admin=1',
             'order#frag',
@@ -170,5 +172,48 @@ final class FastShiftDriverTest extends TestCase
         }
 
         $http->assertNothingSent();
+    }
+
+    public function test_rejects_control_chars_in_bearer_token_and_unsafe_urls(): void
+    {
+        $http = new HttpFactory();
+        $http->fake([
+            FastShiftDriver::DEFAULT_TEST_BASE_URL . '/vpos/order/register' => $http->response([
+                'status' => 'OK',
+                'data' => [
+                    'redirect_url' => 'http://evil.example/pay',
+                    'order' => ['order_number' => FastShiftDriver::generateUuidV4()],
+                ],
+            ], 200),
+        ]);
+
+        // Control chars in bearer_token must be rejected (including trailing newline/tab).
+        foreach (["tok\r\nX-Evil: 1", "tok\n", "tok\t", "tok\x7f"] as $badToken) {
+            $badTokDriver = new FastShiftDriver([
+                'test' => [
+                    'base_url' => FastShiftDriver::DEFAULT_TEST_BASE_URL,
+                    'bearer_token' => $badToken,
+                ],
+            ], 'test', 30, $http);
+            $this->assertFalse($badTokDriver->isConfigured('test'));
+            $res = $badTokDriver->checkout(new CheckoutRequest(
+                orderId: 1,
+                amount: 1000,
+                currency: 'AMD',
+                returnUrl: 'https://shop.am/cb',
+            ));
+            $this->assertFalse($res->success);
+        }
+
+        // Non-HTTPS redirect_url from FastShift must be rejected.
+        $driver = $this->makeDriver($http);
+        $badRedirect = $driver->checkout(new CheckoutRequest(
+            orderId: 2,
+            amount: 1000,
+            currency: 'AMD',
+            returnUrl: 'https://shop.am/cb',
+        ));
+        $this->assertFalse($badRedirect->success);
+        $this->assertSame('invalid_redirect_url', $badRedirect->errorCode);
     }
 }

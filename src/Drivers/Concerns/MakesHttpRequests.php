@@ -33,6 +33,78 @@ trait MakesHttpRequests
             ]);
     }
 
+    /**
+     * Validate a gateway base_url or gateway_url: strict https://, non-empty host,
+     * no userinfo, no query/fragment, no backslashes, and no ASCII control chars.
+     */
+    protected function isValidHttpsBaseUrl(string $url): bool
+    {
+        if ($url === '' || preg_match('/[\x00-\x1F\x7F]/', $url) === 1) {
+            return false;
+        }
+
+        $trimmed = trim($url);
+        if (
+            $trimmed === ''
+            || str_contains($trimmed, '\\')
+            || str_contains($trimmed, '@')
+            || str_contains($trimmed, '?')
+            || str_contains($trimmed, '#')
+        ) {
+            return false;
+        }
+
+        $parsed = parse_url($trimmed);
+        if (! is_array($parsed)) {
+            return false;
+        }
+
+        $scheme = isset($parsed['scheme']) ? strtolower((string) $parsed['scheme']) : '';
+        $host = isset($parsed['host']) ? trim((string) $parsed['host']) : '';
+
+        return $scheme === 'https'
+            && $host !== ''
+            && ! isset($parsed['user'])
+            && ! isset($parsed['pass'])
+            && ! isset($parsed['query'])
+            && ! isset($parsed['fragment']);
+    }
+
+    /**
+     * Validate a gateway-returned redirect/form URL: strict https://, non-empty host,
+     * no userinfo, no backslashes, and no ASCII control chars.
+     */
+    protected function isValidHttpsRedirectUrl(string $url): bool
+    {
+        if ($url === '' || preg_match('/[\x00-\x1F\x7F]/', $url) === 1) {
+            return false;
+        }
+
+        $trimmed = trim($url);
+        if ($trimmed === '' || str_contains($trimmed, '\\')) {
+            return false;
+        }
+
+        $parsed = parse_url($trimmed);
+        if (! is_array($parsed)) {
+            return false;
+        }
+
+        $scheme = isset($parsed['scheme']) ? strtolower((string) $parsed['scheme']) : '';
+        $host = isset($parsed['host']) ? trim((string) $parsed['host']) : '';
+
+        $afterScheme = substr($trimmed, 8);
+        $authority = explode('/', explode('?', explode('#', $afterScheme, 2)[0], 2)[0], 2)[0];
+        if (str_contains($authority, '@')) {
+            return false;
+        }
+
+        return $scheme === 'https'
+            && $host !== ''
+            && ! isset($parsed['user'])
+            && ! isset($parsed['pass']);
+    }
+
     protected function resolveEnvironment(?string $override = null): string
     {
         $env = $override !== null && trim($override) !== ''

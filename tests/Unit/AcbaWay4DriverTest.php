@@ -292,12 +292,119 @@ final class AcbaWay4DriverTest extends TestCase
         $this->assertFalse($badNonce->verified);
         $this->assertStringContainsString('NONCE', $badNonce->message);
 
-        // 4. Omitted NONCE is accepted when P_SIGN is valid.
+        // 4. Omitted NONCE MUST fail closed.
         $noNonce = $driver->capture($ref, 15000.00);
-        $this->assertTrue($noNonce->verified);
+        $this->assertFalse($noNonce->verified);
+        $this->assertStringContainsString('NONCE', $noNonce->message);
 
         // 5. Case-insensitive matching NONCE is accepted.
         $lowerNonce = $driver->capture($ref, 15000.00);
         $this->assertTrue($lowerNonce->verified);
+    }
+
+    public function test_signer_throws_on_unknown_mac_algorithm(): void
+    {
+        $this->expectException(InvalidSignatureException::class);
+        AcbaWay4Signer::normalizeAlgorithm('md5');
+    }
+
+    public function test_rejects_unknown_or_empty_trtype_in_callback_response(): void
+    {
+        $driver = $this->makeDriver();
+        foreach (['', '99', '22'] as $badTrtype) {
+            $payload = [
+                'TERMINAL' => '12345678',
+                'TRTYPE' => $badTrtype,
+                'ORDER' => '000042',
+                'AMOUNT' => '15000.00',
+                'CURRENCY' => 'AMD',
+                'ACTION' => '0',
+                'RC' => '00',
+                'APPROVAL' => '123456',
+                'RRN' => '998877665544',
+                'INT_REF' => 'ABCDEF123456',
+                'TIMESTAMP' => '20261217120000',
+                'NONCE' => 'AABBCCDD11223344',
+            ];
+            $payload['P_SIGN'] = AcbaWay4Signer::signFields($payload, AcbaWay4Signer::RESPONSE_FIELDS, self::SECRET_HEX);
+
+            $res = $driver->handleCallback($payload);
+            $this->assertFalse($res->verified);
+            $this->assertSame(TransactionStatus::Failed, $res->status);
+        }
+    }
+
+    public function test_checkout_rejects_oversized_or_non_digit_order_amount_merchant_terminal_and_bad_gateway_url(): void
+    {
+        $driver = $this->makeDriver();
+
+        // Non-digit ORDER
+        $nonDigit = $driver->checkout(new CheckoutRequest(
+            orderId: 'ORD-42',
+            amount: 1000,
+            currency: 'AMD',
+            returnUrl: 'https://shop.am/return',
+        ));
+        $this->assertFalse($nonDigit->success);
+        $this->assertSame('INVALID_ORDER_ID', $nonDigit->errorCode);
+
+        // Oversized ORDER (>32 digits)
+        $longOrder = $driver->checkout(new CheckoutRequest(
+            orderId: str_repeat('1', 33),
+            amount: 1000,
+            currency: 'AMD',
+            returnUrl: 'https://shop.am/return',
+        ));
+        $this->assertFalse($longOrder->success);
+        $this->assertSame('INVALID_ORDER_ID', $longOrder->errorCode);
+
+        // Oversized AMOUNT (>12 chars)
+        $bigAmount = $driver->checkout(new CheckoutRequest(
+            orderId: 42,
+            amount: 1234567890.50,
+            currency: 'AMD',
+            returnUrl: 'https://shop.am/return',
+        ));
+        $this->assertFalse($bigAmount->success);
+        $this->assertSame('INVALID_AMOUNT', $bigAmount->errorCode);
+
+        // Oversized MERCHANT (>15)
+        $badMerch = $this->makeDriver(['test' => ['merchant_id' => str_repeat('1', 16)]])->checkout(new CheckoutRequest(
+            orderId: 42,
+            amount: 1000,
+            currency: 'AMD',
+            returnUrl: 'https://shop.am/return',
+        ));
+        $this->assertFalse($badMerch->success);
+        $this->assertSame('INVALID_CONFIGURATION', $badMerch->errorCode);
+
+        // Oversized TERMINAL (>8)
+        $badTerm = $this->makeDriver(['test' => ['terminal_id' => '123456789']])->checkout(new CheckoutRequest(
+            orderId: 42,
+            amount: 1000,
+            currency: 'AMD',
+            returnUrl: 'https://shop.am/return',
+        ));
+        $this->assertFalse($badTerm->success);
+        $this->assertSame('INVALID_CONFIGURATION', $badTerm->errorCode);
+
+        // Invalid gateway_url (non-HTTPS, userinfo, query, backslash, control char)
+        foreach ([
+            'http://mpi-test.acba.am/cgi',
+            'https://user:pass@mpi-test.acba.am/cgi',
+            'https://mpi-test.acba.am/cgi?x=1',
+            'https://mpi-test.acba.am/cgi#frag',
+            'https://mpi-test.acba.am\\cgi',
+            "https://mpi-test.acba.am/cgi\n",
+        ] as $badUrl) {
+            $res = $this->makeDriver(['test' => ['gateway_url' => $badUrl]])->checkout(new CheckoutRequest(
+                orderId: 42,
+                amount: 1000,
+                currency: 'AMD',
+                returnUrl: 'https://shop.am/return',
+            ));
+            $this->assertFalse($res->success, "Expected failure for gateway_url: {$badUrl}");
+            $this->assertSame('INVALID_GATEWAY_URL', $res->errorCode);
+        }
     }
 }

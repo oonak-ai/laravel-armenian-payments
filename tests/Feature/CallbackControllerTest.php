@@ -245,4 +245,45 @@ final class CallbackControllerTest extends TestCase
         $this->post('/armenian-payments/idram.evil/callback')->assertNotFound();
         $this->get('/armenian-payments/idram$bad/return')->assertNotFound();
     }
+
+    public function test_dispatched_event_payloads_are_redacted_and_return_rejects_mismatched_gateway_order_id(): void
+    {
+        Event::fake();
+
+        $manager = $this->app->make(PaymentManager::class);
+        $fake = $manager->fake(new FakeDriver('idram'));
+        $fake->willReturnCallbackResult(new TransactionResult(
+            verified: true,
+            status: TransactionStatus::Completed,
+            gatewayOrderId: 'ORD-777',
+            amount: 1000.0,
+            currency: 'AMD',
+            driver: 'idram',
+        ));
+
+        $this->post('/armenian-payments/idram/callback', [
+            'ORDER' => 'ORD-777',
+            'EDP_CHECKSUM' => 'super-secret-checksum',
+            'password' => 'secret-pass',
+            'Authorization' => 'Bearer top-secret-bearer',
+        ])->assertOk();
+
+        Event::assertDispatched(PaymentSucceeded::class, function (PaymentSucceeded $event): bool {
+            return ($event->payload['EDP_CHECKSUM'] ?? null) === '[REDACTED]'
+                && ($event->payload['password'] ?? null) === '[REDACTED]'
+                && ($event->payload['Authorization'] ?? null) === '[REDACTED]';
+        });
+
+        // Return with mismatched gatewayOrderId vs signed ap_order MUST be rejected.
+        $signer = $this->app->make(ReturnUrlSigner::class);
+        $signedUrl = $signer->sign('/armenian-payments/idram/return', 'ORD-EXPECTED', 'idram');
+
+        $this->get($signedUrl)->assertStatus(400)->assertContent('INVALID');
+        Event::assertDispatched(PaymentFailed::class, function (PaymentFailed $event): bool {
+            return str_contains($event->result->message, 'does not match signed return order ID')
+                && ($event->payload[ReturnUrlSigner::PARAM_SIGNATURE] ?? null) === '[REDACTED]';
+        });
+
+        $manager->clearFake();
+    }
 }

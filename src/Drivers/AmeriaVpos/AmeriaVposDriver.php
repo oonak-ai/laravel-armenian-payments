@@ -13,6 +13,7 @@ use OonaTools\ArmenianPayments\Data\TransactionResult;
 use OonaTools\ArmenianPayments\Drivers\Concerns\MakesHttpRequests;
 use OonaTools\ArmenianPayments\Enums\TransactionStatus;
 use OonaTools\ArmenianPayments\Support\Currency;
+use OonaTools\ArmenianPayments\Support\PayloadRedactor;
 use Throwable;
 
 /**
@@ -79,6 +80,7 @@ final class AmeriaVposDriver implements DriverInterface
         $creds = $this->resolveCredentials($this->resolveEnvironment($environment));
 
         return $creds['base_url'] !== ''
+            && $this->isValidHttpsBaseUrl($creds['base_url'])
             && $creds['client_id'] !== ''
             && $creds['username'] !== ''
             && $creds['password'] !== '';
@@ -148,6 +150,13 @@ final class AmeriaVposDriver implements DriverInterface
     {
         $env = $this->resolveEnvironment($request->environment);
         $creds = $this->resolveCredentials($env);
+
+        if (! $this->isValidHttpsBaseUrl($creds['base_url'])) {
+            return CheckoutResponse::failure(
+                'Ameriabank vPOS base_url must be a valid https:// URL without userinfo, query, fragment, backslash, or control characters.',
+                'invalid_base_url',
+            );
+        }
 
         if (! $this->isConfigured($env)) {
             return CheckoutResponse::failure(
@@ -222,6 +231,14 @@ final class AmeriaVposDriver implements DriverInterface
                 'lang' => $lang,
             ],
         );
+
+        if (! $this->isValidHttpsRedirectUrl($redirectUrl)) {
+            return CheckoutResponse::failure(
+                'Ameriabank vPOS generated an invalid or non-HTTPS redirect URL.',
+                'invalid_redirect_url',
+                $data,
+            );
+        }
 
         return CheckoutResponse::redirect(
             redirectUrl: $redirectUrl,
@@ -647,6 +664,14 @@ final class AmeriaVposDriver implements DriverInterface
      */
     private function postJson(string $url, array $body): array
     {
+        if (! $this->isValidHttpsBaseUrl($url)) {
+            return [
+                'ok' => false,
+                'error' => 'Invalid Ameriabank vPOS endpoint URL: must be a valid https:// URL.',
+                'data' => [],
+            ];
+        }
+
         try {
             $response = $this->newSecureHttpRequest()
                 ->acceptJson()
@@ -655,7 +680,7 @@ final class AmeriaVposDriver implements DriverInterface
         } catch (Throwable $e) {
             return [
                 'ok' => false,
-                'error' => sprintf('Could not connect to Ameriabank vPOS: %s', $e->getMessage()),
+                'error' => sprintf('Could not connect to Ameriabank vPOS: %s', PayloadRedactor::redactString($e->getMessage())),
                 'data' => [],
             ];
         }
@@ -688,7 +713,8 @@ final class AmeriaVposDriver implements DriverInterface
             : [];
 
         $defaultBase = $environment === 'live' ? self::DEFAULT_LIVE_BASE_URL : self::DEFAULT_TEST_BASE_URL;
-        $baseUrl = trim((string) ($envConfig['base_url'] ?? $defaultBase));
+        $rawBaseUrl = array_key_exists('base_url', $envConfig) ? (string) $envConfig['base_url'] : $defaultBase;
+        $baseUrl = trim($rawBaseUrl, ' ');
         if ($baseUrl === '') {
             $baseUrl = $defaultBase;
         }

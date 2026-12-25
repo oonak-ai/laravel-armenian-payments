@@ -13,6 +13,7 @@ use OonaTools\ArmenianPayments\Data\TransactionResult;
 use OonaTools\ArmenianPayments\Drivers\Concerns\MakesHttpRequests;
 use OonaTools\ArmenianPayments\Enums\TransactionStatus;
 use OonaTools\ArmenianPayments\Support\Currency;
+use OonaTools\ArmenianPayments\Support\PayloadRedactor;
 use Throwable;
 
 /**
@@ -69,6 +70,7 @@ abstract class AbstractArcaIpayDriver implements DriverInterface
         $creds = $this->resolveCredentials($this->resolveEnvironment($environment), 'AMD');
 
         return $creds['base_url'] !== ''
+            && $this->isValidHttpsBaseUrl($creds['base_url'])
             && $creds['username'] !== ''
             && $creds['password'] !== '';
     }
@@ -104,7 +106,13 @@ abstract class AbstractArcaIpayDriver implements DriverInterface
         }
 
         $creds = $this->resolveCredentials($env, $currencyAlpha);
-        if ($creds['base_url'] === '' || $creds['username'] === '' || $creds['password'] === '') {
+        if (! $this->isValidHttpsBaseUrl($creds['base_url'])) {
+            return CheckoutResponse::failure(
+                sprintf('%s base_url must be a valid https:// URL without userinfo, query, fragment, backslash, or control characters.', $this->name()),
+                'invalid_base_url',
+            );
+        }
+        if ($creds['username'] === '' || $creds['password'] === '') {
             return CheckoutResponse::failure(
                 sprintf('%s credentials are incomplete. Please check configuration.', $this->name()),
                 'config_incomplete',
@@ -151,7 +159,8 @@ abstract class AbstractArcaIpayDriver implements DriverInterface
         $errorCode = self::extractErrorCode($data);
         $errorMsg = self::extractErrorMessage($data);
         $pgId = isset($data['orderId']) ? trim((string) $data['orderId']) : '';
-        $formUrl = isset($data['formUrl']) ? trim((string) $data['formUrl']) : '';
+        $rawFormUrl = isset($data['formUrl']) ? (string) $data['formUrl'] : '';
+        $formUrl = trim($rawFormUrl);
 
         if (($errorCode !== null && $errorCode !== '0') || $pgId === '' || $formUrl === '') {
             $msg = ArcaIpayErrors::formatMessage($errorCode ?? '', $errorMsg);
@@ -159,6 +168,14 @@ abstract class AbstractArcaIpayDriver implements DriverInterface
             return CheckoutResponse::failure(
                 sprintf('%s order registration failed: %s', $this->name(), $msg !== '' ? $msg : 'Missing orderId or formUrl'),
                 $errorCode ?? 'register_failed',
+                $data,
+            );
+        }
+
+        if (! $this->isValidHttpsRedirectUrl($rawFormUrl)) {
+            return CheckoutResponse::failure(
+                sprintf('%s returned an invalid or non-HTTPS formUrl.', $this->name()),
+                'invalid_redirect_url',
                 $data,
             );
         }
@@ -618,6 +635,14 @@ abstract class AbstractArcaIpayDriver implements DriverInterface
      */
     protected function postForm(string $url, array $params): array
     {
+        if (! $this->isValidHttpsBaseUrl($url)) {
+            return [
+                'ok' => false,
+                'error' => sprintf('Invalid %s endpoint URL: must be a valid https:// URL.', $this->name()),
+                'data' => [],
+            ];
+        }
+
         try {
             $response = $this->newSecureHttpRequest()
                 ->accept('application/json, text/plain, */*')
@@ -626,7 +651,7 @@ abstract class AbstractArcaIpayDriver implements DriverInterface
         } catch (Throwable $e) {
             return [
                 'ok' => false,
-                'error' => sprintf('Could not connect to %s: %s', $this->name(), $e->getMessage()),
+                'error' => sprintf('Could not connect to %s: %s', $this->name(), PayloadRedactor::redactString($e->getMessage())),
                 'data' => [],
             ];
         }
@@ -661,7 +686,8 @@ abstract class AbstractArcaIpayDriver implements DriverInterface
             : [];
 
         $defaultBase = $environment === 'live' ? $this->defaultLiveBaseUrl() : $this->defaultTestBaseUrl();
-        $baseUrl = trim((string) ($envConfig['base_url'] ?? $defaultBase));
+        $rawBaseUrl = array_key_exists('base_url', $envConfig) ? (string) $envConfig['base_url'] : $defaultBase;
+        $baseUrl = trim($rawBaseUrl, ' ');
         if ($baseUrl === '') {
             $baseUrl = $defaultBase;
         }

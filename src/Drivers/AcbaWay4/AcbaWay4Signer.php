@@ -187,6 +187,9 @@ final class AcbaWay4Signer
         return $unixTime === null ? gmdate('YmdHis') : gmdate('YmdHis', $unixTime);
     }
 
+    /**
+     * @throws InvalidSignatureException When the MAC algorithm is unsupported.
+     */
     public static function normalizeAlgorithm(string $algorithm): string
     {
         $algo = strtolower(trim($algorithm));
@@ -196,6 +199,9 @@ final class AcbaWay4Signer
             return $algo;
         }
 
-        return 'sha1';
+        throw new InvalidSignatureException(sprintf(
+            'Unsupported ACBA WAY4 MAC algorithm "%s". Expected sha1, sha256, or sha512.',
+            $algorithm,
+        ));
     }
 }

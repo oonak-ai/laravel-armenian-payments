@@ -16,6 +16,7 @@ use OonaTools\ArmenianPayments\Events\PaymentPrecheckRequested;
 use OonaTools\ArmenianPayments\Events\PaymentRefunded;
 use OonaTools\ArmenianPayments\Events\PaymentSucceeded;
 use OonaTools\ArmenianPayments\PaymentManager;
+use OonaTools\ArmenianPayments\Support\PayloadRedactor;
 use OonaTools\ArmenianPayments\Support\ReturnUrlSigner;
 use Throwable;
 
@@ -101,6 +102,14 @@ final class CallbackController
             return new Response('ERROR', 500, ['Content-Type' => 'text/plain; charset=UTF-8']);
         }
 
+        if ($result->gatewayOrderId !== '' && ! hash_equals($orderId, $result->gatewayOrderId)) {
+            $result = TransactionResult::rejected(
+                'Gateway order ID does not match signed return order ID.',
+                $result->raw,
+                $slug,
+            );
+        }
+
         $this->dispatchEvent($slug, $result, $payload);
 
         return new Response(
@@ -141,24 +150,28 @@ final class CallbackController
      */
     private function dispatchEvent(string $driver, TransactionResult $result, array $payload): void
     {
+        $redacted = PayloadRedactor::redact($payload);
+        /** @var array<string, mixed> $safePayload */
+        $safePayload = is_array($redacted) ? $redacted : [];
+
         if (! $result->verified && in_array($result->status, [
             TransactionStatus::Completed,
             TransactionStatus::Authorized,
             TransactionStatus::Refunded,
             TransactionStatus::PartiallyRefunded,
         ], true)) {
-            $this->events->dispatch(new PaymentFailed($driver, $result, $payload));
+            $this->events->dispatch(new PaymentFailed($driver, $result, $safePayload));
 
             return;
         }
 
         $event = match ($result->status) {
-            TransactionStatus::Completed => new PaymentSucceeded($driver, $result, $payload),
-            TransactionStatus::Authorized => new PaymentAuthorized($driver, $result, $payload),
-            TransactionStatus::Pending => new PaymentPending($driver, $result, $payload),
-            TransactionStatus::PrecheckOk => new PaymentPrecheckRequested($driver, $result, $payload),
-            TransactionStatus::Refunded, TransactionStatus::PartiallyRefunded => new PaymentRefunded($driver, $result, $payload),
-            default => new PaymentFailed($driver, $result, $payload),
+            TransactionStatus::Completed => new PaymentSucceeded($driver, $result, $safePayload),
+            TransactionStatus::Authorized => new PaymentAuthorized($driver, $result, $safePayload),
+            TransactionStatus::Pending => new PaymentPending($driver, $result, $safePayload),
+            TransactionStatus::PrecheckOk => new PaymentPrecheckRequested($driver, $result, $safePayload),
+            TransactionStatus::Refunded, TransactionStatus::PartiallyRefunded => new PaymentRefunded($driver, $result, $safePayload),
+            default => new PaymentFailed($driver, $result, $safePayload),
         };
 
         $this->events->dispatch($event);

@@ -13,6 +13,7 @@ use OonaTools\ArmenianPayments\Data\TransactionResult;
 use OonaTools\ArmenianPayments\Drivers\Concerns\MakesHttpRequests;
 use OonaTools\ArmenianPayments\Enums\TransactionStatus;
 use OonaTools\ArmenianPayments\Support\Currency;
+use OonaTools\ArmenianPayments\Support\PayloadRedactor;
 use Throwable;
 
 /**
@@ -77,6 +78,7 @@ final class InecoDriver implements DriverInterface
         $creds = $this->resolveCredentials($this->resolveEnvironment($environment));
 
         return $creds['base_url'] !== ''
+            && $this->isValidHttpsBaseUrl($creds['base_url'])
             && $creds['username'] !== ''
             && $creds['password'] !== '';
     }
@@ -103,6 +105,13 @@ final class InecoDriver implements DriverInterface
     {
         $env = $this->resolveEnvironment($request->environment);
         $creds = $this->resolveCredentials($env);
+
+        if (! $this->isValidHttpsBaseUrl($creds['base_url'])) {
+            return CheckoutResponse::failure(
+                'Inecobank base_url must be a valid https:// URL without userinfo, query, fragment, backslash, or control characters.',
+                'invalid_base_url',
+            );
+        }
 
         if (! $this->isConfigured($env)) {
             return CheckoutResponse::failure(
@@ -160,7 +169,8 @@ final class InecoDriver implements DriverInterface
         $errorCode = self::extractErrorCode($data);
         $errorMsg = self::extractErrorMessage($data);
         $pgId = isset($data['orderId']) ? trim((string) $data['orderId']) : '';
-        $formUrl = isset($data['formUrl']) ? trim((string) $data['formUrl']) : '';
+        $rawFormUrl = isset($data['formUrl']) ? (string) $data['formUrl'] : '';
+        $formUrl = trim($rawFormUrl);
 
         if (($errorCode !== null && $errorCode !== '0') || $pgId === '' || $formUrl === '') {
             $msg = InecoErrors::formatMessage($errorCode ?? '', $errorMsg);
@@ -168,6 +178,14 @@ final class InecoDriver implements DriverInterface
             return CheckoutResponse::failure(
                 sprintf('Inecobank registration failed: %s', $msg !== '' ? $msg : 'Missing orderId or formUrl'),
                 $errorCode ?? 'register_failed',
+                $data,
+            );
+        }
+
+        if (! $this->isValidHttpsRedirectUrl($rawFormUrl)) {
+            return CheckoutResponse::failure(
+                'Inecobank returned an invalid or non-HTTPS formUrl.',
+                'invalid_redirect_url',
                 $data,
             );
         }
@@ -572,6 +590,14 @@ final class InecoDriver implements DriverInterface
      */
     private function postRequest(string $url, array $body): array
     {
+        if (! $this->isValidHttpsBaseUrl($url)) {
+            return [
+                'ok' => false,
+                'error' => 'Invalid Inecobank endpoint URL: must be a valid https:// URL.',
+                'data' => [],
+            ];
+        }
+
         $format = (($this->config['request_format'] ?? 'json') === 'form') ? 'form' : 'json';
 
         try {
@@ -582,7 +608,7 @@ final class InecoDriver implements DriverInterface
         } catch (Throwable $e) {
             return [
                 'ok' => false,
-                'error' => sprintf('Could not connect to Inecobank: %s', $e->getMessage()),
+                'error' => sprintf('Could not connect to Inecobank: %s', PayloadRedactor::redactString($e->getMessage())),
                 'data' => [],
             ];
         }
@@ -644,7 +670,8 @@ final class InecoDriver implements DriverInterface
             ? $this->config[$environment]
             : [];
 
-        $baseUrl = trim((string) ($envConfig['base_url'] ?? self::DEFAULT_BASE_URL));
+        $rawBaseUrl = array_key_exists('base_url', $envConfig) ? (string) $envConfig['base_url'] : self::DEFAULT_BASE_URL;
+        $baseUrl = trim($rawBaseUrl, ' ');
         if ($baseUrl === '') {
             $baseUrl = self::DEFAULT_BASE_URL;
         }

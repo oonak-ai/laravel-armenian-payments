@@ -13,6 +13,7 @@ use OonaTools\ArmenianPayments\Data\TransactionResult;
 use OonaTools\ArmenianPayments\Drivers\Concerns\MakesHttpRequests;
 use OonaTools\ArmenianPayments\Enums\TransactionStatus;
 use OonaTools\ArmenianPayments\Support\Currency;
+use OonaTools\ArmenianPayments\Support\PayloadRedactor;
 use Throwable;
 
 /**
@@ -109,6 +110,7 @@ final class AcbaWay4Driver implements DriverInterface
         $creds = $this->resolveCredentials($this->resolveEnvironment($environment));
 
         return $creds['gateway_url'] !== ''
+            && $this->isValidHttpsBaseUrl($creds['gateway_url'])
             && $creds['merchant_id'] !== ''
             && $creds['terminal_id'] !== ''
             && $creds['secret_key'] !== '';
@@ -119,10 +121,24 @@ final class AcbaWay4Driver implements DriverInterface
         $env = $this->resolveEnvironment($request->environment);
         $creds = $this->resolveCredentials($env);
 
-        if (! $this->isConfigured($env)) {
+        if ($creds['gateway_url'] === '' || ! $this->isValidHttpsBaseUrl($creds['gateway_url'])) {
+            return CheckoutResponse::failure(
+                'ACBA Bank WAY4 gateway_url must be a valid https:// URL without userinfo, query, fragment, backslash, or control characters.',
+                'INVALID_GATEWAY_URL',
+            );
+        }
+
+        if ($creds['merchant_id'] === '' || $creds['terminal_id'] === '' || $creds['secret_key'] === '') {
             return CheckoutResponse::failure(
                 'ACBA Bank WAY4 credentials are incomplete for the selected environment.',
                 'NOT_CONFIGURED',
+            );
+        }
+
+        if (strlen($creds['merchant_id']) > 15 || strlen($creds['terminal_id']) > 8) {
+            return CheckoutResponse::failure(
+                'ACBA Bank WAY4 MERCHANT ID must be <= 15 chars and TERMINAL ID <= 8 chars.',
+                'INVALID_CONFIGURATION',
             );
         }
 
@@ -140,17 +156,35 @@ final class AcbaWay4Driver implements DriverInterface
             );
         }
 
-        $orderNum = (string) preg_replace('/\D+/', '', $request->gatewayOrderId);
-        if (strlen($orderNum) < 6) {
-            $orderNum = str_pad($orderNum, 6, '0', STR_PAD_LEFT);
+        $rawOrder = trim($request->gatewayOrderId);
+        if ($rawOrder === '' || preg_match('/^\d+\z/', $rawOrder) !== 1) {
+            return CheckoutResponse::failure(
+                'ACBA WAY4 ORDER must contain digits only.',
+                'INVALID_ORDER_ID',
+            );
         }
-        $orderNum = substr($orderNum, 0, 32);
+        if (strlen($rawOrder) > 32) {
+            return CheckoutResponse::failure(
+                'ACBA WAY4 ORDER must not exceed 32 digits.',
+                'INVALID_ORDER_ID',
+            );
+        }
+        $orderNum = strlen($rawOrder) < 6
+            ? str_pad($rawOrder, 6, '0', STR_PAD_LEFT)
+            : $rawOrder;
 
         $trtype = (($this->config['transaction_mode'] ?? 'sale') === 'preauth')
             ? self::TRTYPE_PREAUTH
             : self::TRTYPE_SALE;
 
         $amountStr = Currency::formatDecimal($request->amount, 2);
+        if (strlen($amountStr) > 12) {
+            return CheckoutResponse::failure(
+                'Payment amount exceeds ACBA WAY4 12-character AMOUNT limit.',
+                'INVALID_AMOUNT',
+            );
+        }
+
         $merchName = trim((string) ($this->config['merchant_name'] ?? '')) !== ''
             ? (string) $this->config['merchant_name']
             : $request->merchantName;
@@ -163,14 +197,14 @@ final class AcbaWay4Driver implements DriverInterface
         $currencyAlpha = Currency::normalize($request->currency) ?? '';
 
         $signedFields = [
-            'AMOUNT' => substr($amountStr, 0, 12),
+            'AMOUNT' => $amountStr,
             'CURRENCY' => substr($currencyAlpha, 0, 3),
             'ORDER' => $orderNum,
             'DESC' => $this->truncateAsciiSafe($request->description, 50),
             'MERCH_NAME' => $this->truncateAsciiSafe($merchName, 50),
             'MERCH_URL' => substr(trim($merchUrl), 0, 250),
-            'MERCHANT' => substr($creds['merchant_id'], 0, 15),
-            'TERMINAL' => substr($creds['terminal_id'], 0, 8),
+            'MERCHANT' => $creds['merchant_id'],
+            'TERMINAL' => $creds['terminal_id'],
             'EMAIL' => substr($email, 0, 80),
             'TRTYPE' => $trtype,
             'COUNTRY' => substr($country, 0, 2),
@@ -328,7 +362,7 @@ final class AcbaWay4Driver implements DriverInterface
             );
         }
 
-        $order = $reference->gatewayOrderId;
+        $order = trim($reference->gatewayOrderId);
         $rrn = $reference->rrn;
         $intRef = $reference->intRef;
 
@@ -342,9 +376,34 @@ final class AcbaWay4Driver implements DriverInterface
             );
         }
 
+        if (preg_match('/^\d{1,32}\z/', $order) !== 1) {
+            return TransactionResult::rejected(
+                'ACBA WAY4 ORDER must contain 1 to 32 digits.',
+                ['ORDER' => $order],
+                self::SLUG,
+            );
+        }
+
+        if (strlen($creds['terminal_id']) > 8) {
+            return TransactionResult::rejected(
+                'ACBA Bank WAY4 TERMINAL ID must not exceed 8 characters.',
+                [],
+                self::SLUG,
+            );
+        }
+
+        $amountStr = Currency::formatDecimal($amount, 2);
+        if (strlen($amountStr) > 12) {
+            return TransactionResult::rejected(
+                'Payment amount exceeds ACBA WAY4 12-character AMOUNT limit.',
+                ['AMOUNT' => $amountStr],
+                self::SLUG,
+            );
+        }
+
         $fields = [
             'ORDER' => $order,
-            'AMOUNT' => Currency::formatDecimal($amount, 2),
+            'AMOUNT' => $amountStr,
             'CURRENCY' => substr($currency, 0, 3),
             'RRN' => $rrn,
             'INT_REF' => $intRef,
@@ -371,7 +430,7 @@ final class AcbaWay4Driver implements DriverInterface
                 verified: false,
                 status: TransactionStatus::Failed,
                 trtype: $trtype,
-                message: sprintf('Could not reach ACBA WAY4 gateway: %s', $e->getMessage()),
+                message: sprintf('Could not reach ACBA WAY4 gateway: %s', PayloadRedactor::redactString($e->getMessage())),
                 driver: self::SLUG,
             );
         }
@@ -418,9 +477,9 @@ final class AcbaWay4Driver implements DriverInterface
             );
         }
 
-        if (($parsed['NONCE'] ?? '') !== '' && ! hash_equals(strtoupper($fields['NONCE']), strtoupper($parsed['NONCE']))) {
+        if (($parsed['NONCE'] ?? '') === '' || ! hash_equals(strtoupper($fields['NONCE']), strtoupper($parsed['NONCE']))) {
             return TransactionResult::rejected(
-                'NONCE mismatch in ACBA WAY4 backoffice response.',
+                'Missing or mismatched NONCE in ACBA WAY4 backoffice response.',
                 $parsed,
                 self::SLUG,
             );
@@ -511,13 +570,32 @@ final class AcbaWay4Driver implements DriverInterface
             );
         }
 
+        if (! in_array($trtype, [
+            self::TRTYPE_PREAUTH,
+            self::TRTYPE_SALE,
+            self::TRTYPE_COMPLETION,
+            self::TRTYPE_REVERSAL,
+        ], true)) {
+            return TransactionResult::rejected(
+                sprintf('Unexpected or missing TRTYPE "%s" in ACBA WAY4 response.', $trtype),
+                $data,
+                self::SLUG,
+            );
+        }
+
         if ($action === '0' && ($rc === '' || $rc === '00')) {
             if ($trtype === self::TRTYPE_PREAUTH) {
                 $status = TransactionStatus::Authorized;
             } elseif ($trtype === self::TRTYPE_REVERSAL) {
                 $status = TransactionStatus::Refunded;
-            } else {
+            } elseif ($trtype === self::TRTYPE_SALE || $trtype === self::TRTYPE_COMPLETION) {
                 $status = TransactionStatus::Completed;
+            } else {
+                return TransactionResult::rejected(
+                    sprintf('Unexpected TRTYPE "%s" in ACBA WAY4 response.', $trtype),
+                    $data,
+                    self::SLUG,
+                );
             }
         } else {
             $status = TransactionStatus::Failed;
@@ -589,7 +667,8 @@ final class AcbaWay4Driver implements DriverInterface
             : [];
 
         $defaultUrl = $environment === 'live' ? self::DEFAULT_LIVE_URL : self::DEFAULT_TEST_URL;
-        $gatewayUrl = trim((string) ($envConfig['gateway_url'] ?? $defaultUrl));
+        $rawGatewayUrl = array_key_exists('gateway_url', $envConfig) ? (string) $envConfig['gateway_url'] : $defaultUrl;
+        $gatewayUrl = trim($rawGatewayUrl, ' ');
         if ($gatewayUrl === '') {
             $gatewayUrl = $defaultUrl;
         }

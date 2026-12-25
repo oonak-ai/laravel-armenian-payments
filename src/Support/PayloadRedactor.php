@@ -105,18 +105,32 @@ final class PayloadRedactor
         return false;
     }
 
-    private static function redactString(string $value): string
+    public static function redactString(string $value): string
     {
-        // Redact Bearer and Basic credentials anywhere within a string (headers, logs, exception messages).
+        // Redact URL userinfo (https://user:pass@host -> https://[REDACTED]@host).
         $redacted = (string) preg_replace(
-            '/\b(Bearer|Basic)\s+\S+/i',
-            '$1 ' . self::REDACTED,
+            '/(https?:\/\/)([^\/\s@]+)@/i',
+            '$1' . self::REDACTED . '@',
             $value,
         );
 
-        // Redact sensitive URL query parameters.
+        // Redact Bearer and Basic credentials anywhere within a string (headers, logs, exception messages).
         $redacted = (string) preg_replace(
-            '/(ap_sig|p_sign|password|secret|token|checksum|opaque)=[^&\s#]+/i',
+            '/\b(Bearer|Basic)\s+[^\s,;"\'&]+/i',
+            '$1 ' . self::REDACTED,
+            $redacted,
+        );
+
+        // Redact X-Api-Token / X-Api-Key header-style values.
+        $redacted = (string) preg_replace(
+            '/\b(X-Api-Token|X-Api-Key)\s*[:=]\s*[^\s,;"\'&]+/i',
+            '$1: ' . self::REDACTED,
+            $redacted,
+        );
+
+        // Redact sensitive URL query parameters and key=value pairs.
+        $redacted = (string) preg_replace(
+            '/(ap_sig|p_sign|password|passwd|secret|client_secret|private_key|token|api_token|access_token|refresh_token|api_key|apikey|checksum|opaque)=[^&\s#,"\' ;]+/i',
             '$1=' . self::REDACTED,
             $redacted,
         );

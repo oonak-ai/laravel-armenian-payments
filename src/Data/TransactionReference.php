@@ -40,9 +40,9 @@ final class TransactionReference
             throw new \InvalidArgumentException('Transaction reference amount must be a finite number.');
         }
 
-        $this->gatewayOrderId = trim($gatewayOrderId);
-        $this->intRef = trim($intRef);
-        $this->rrn = trim($rrn);
+        $this->gatewayOrderId = trim($gatewayOrderId, ' ');
+        $this->intRef = trim($intRef, ' ');
+        $this->rrn = trim($rrn, ' ');
         $this->amount = $amount;
         $this->currency = strtoupper(trim($currency));
         $this->status = $status;
